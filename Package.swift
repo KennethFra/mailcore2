@@ -15,6 +15,9 @@ let package = Package(
     ],
     targets: [
         .binaryTarget(name: "MailCore2",
-                      path: "bin/MailCore2.xcframework.zip")
+                      path: "bin/MailCore2.xcframework.zip"),
+        .testTarget(name: "MailCoreRenderingTests",
+                    dependencies: ["MailCore2"],
+                    path: "Rebuild/Tests")
     ]
 )

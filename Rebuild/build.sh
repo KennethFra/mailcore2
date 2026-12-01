@@ -1,7 +1,5 @@
 #!/bin/bash
-# Rebuilds bin/MailCore2.xcframework.zip: the 2020 framework from
-# bin/MailCore2-2020-09-24.xcframework.zip plus an arm64 iOS Simulator slice.
-# The device and macOS frameworks are copied unchanged.
+# Builds the MailCore framework for every platform declared in Package.swift.
 set -euo pipefail
 unset SDKROOT IPHONEOS_DEPLOYMENT_TARGET
 
@@ -18,7 +16,6 @@ CTEMPLATE_REVISION=2c6ff9ae7d0ae1b973e57dd19859b95282776194
 TIDY_REVISION=71aaa8669c664447743bba73e07d70c291548dca
 SASL_URL=https://github.com/cyrusimap/cyrus-sasl/releases/download/cyrus-sasl-2.1.26/cyrus-sasl-2.1.26.tar.gz
 SASL_SHA256=8fbc5136512b59bb793657f36fadda6359cae3b08f01fd16b3d406f1345b7bc3
-DEVICE_SHA256=f1d17949bc6445314b1d7a8cffc7d1d8a848077387f48c6b31a88f5e4d1f725f
 
 SIMULATOR_SETTINGS=(
     -sdk iphonesimulator ARCHS=arm64 ONLY_ACTIVE_ARCH=YES EXCLUDED_ARCHS=
@@ -36,11 +33,6 @@ checkout() {
 rm -rf "$OUTPUT" "$LOGS"
 mkdir -p "$SOURCES" "$OUTPUT" "$LOGS"
 EXTERNALS="$OUTPUT/externals"
-
-echo "Original framework"
-ditto -x -k "$REPO/bin/MailCore2-2020-09-24.xcframework.zip" "$OUTPUT/original"
-ORIGINAL="$OUTPUT/original/MailCore2.xcframework"
-[[ "$(shasum -a 256 "$ORIGINAL/ios-arm64_armv7/MailCore.framework/MailCore" | awk '{print $1}')" == "$DEVICE_SHA256" ]]
 
 echo "ctemplate and tidy"
 for spec in "ctemplate https://github.com/dinhviethoa/ctemplate.git $CTEMPLATE_REVISION ctemplate.xcodeproj ctemplate-ios libctemplate-ios.a ctemplate-ios" \
@@ -107,26 +99,69 @@ rsync -aL "$products/include/" "$EXTERNALS/libetpan-ios/include/"
 echo "MailCore"
 checkout mailcore2 https://github.com/MailCore/mailcore2.git "$MAILCORE_REVISION"
 MAILCORE="$SOURCES/mailcore2"
+# Build every slice from the source matching the original public headers, with
+# this fork's encoder implementation. The package links the resulting binary.
+cp "$REPO/src/core/basetypes/MCString.cpp" "$MAILCORE/src/core/basetypes/MCString.cpp"
 mkdir -p "$MAILCORE/Externals"
 cp -R "$EXTERNALS/." "$MAILCORE/Externals/"
-# Marks the dependencies as installed so the build doesn't download prebuilt ones.
 cp "$MAILCORE/scripts/deps-versions.plist" "$MAILCORE/scripts/installed-deps-versions.plist"
-xcodebuild -project "$MAILCORE/build-mac/mailcore2.xcodeproj" -target "mailcore ios" -configuration Release \
-    SYMROOT="$OUTPUT/mailcore/products" OBJROOT="$OUTPUT/mailcore/intermediates" \
-    VALID_ARCHS=arm64 "${SIMULATOR_SETTINGS[@]}" build > "$LOGS/mailcore.log" 2>&1
+
+build_framework() {
+    local name="$1" target="$2" sdk="$3" arch="$4"
+    shift 4
+    xcodebuild -project "$MAILCORE/build-mac/mailcore2.xcodeproj" -target "$target" -configuration Release \
+        -sdk "$sdk" ARCHS="$arch" VALID_ARCHS="$arch" ONLY_ACTIVE_ARCH=YES EXCLUDED_ARCHS= \
+        ENABLE_BITCODE=NO CODE_SIGNING_ALLOWED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO \
+        SYMROOT="$OUTPUT/$name/products" OBJROOT="$OUTPUT/$name/objects" "$@" build > "$LOGS/$name.log" 2>&1
+}
+
+build_framework simulator-arm64 'mailcore ios' iphonesimulator arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0
+
+# The historical dependency archives support the other architectures, including
+# Intel simulators. Keep their headers and libraries together for these builds.
+mv "$MAILCORE/Externals" "$OUTPUT/simulator-arm64-externals"
+mkdir -p "$MAILCORE/Externals"
+install_dependency() {
+    local name="$1" version="$2" checksum="$3"
+    local archive="$SOURCES/$name-$version.zip"
+    if [[ ! -f "$archive" ]]; then
+        curl --fail --location --retry 2 "https://d.etpan.org/mailcore2-deps/$name/$name-$version.zip" -o "$archive.tmp"
+        mv "$archive.tmp" "$archive"
+    fi
+    echo "$checksum  $archive" | shasum -a 256 --check --status
+    unzip -q "$archive" -d "$OUTPUT/dependencies"
+    local component
+    for component in "$OUTPUT/dependencies/$name-$version/"*; do
+        if [[ -d "$component" ]]; then
+            cp -R "$component" "$MAILCORE/Externals/"
+        fi
+    done
+}
+
+install_dependency ctemplate-ios 4 e999c67c8bd490ed803ed1d86e79a813457c0b8508819162dd5dd3eee7a7990d
+install_dependency libetpan-ios 21 68366045653b8c1db5aaf77b9ae8dda459e779ec41b32929266792e13b4b8655
+install_dependency tidy-html5-ios 4 8f72dfd279c34638079e20a0b86eea432deb2d6249e98b571e1bc7ac8a46a6df
+install_dependency ctemplate-osx 3 b09afed0f1a101cdca4dc9421b93f37bb14e869e88f4edfea7981d7e5d1ebecb
+install_dependency libetpan-osx 21 9d14b25efd611ad585de60332bc7f7b8174970c906780cd540a52ac00c7dcb93
+
+build_framework device 'mailcore ios' iphoneos arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0
+build_framework simulator-intel 'mailcore ios' iphonesimulator x86_64 IPHONEOS_DEPLOYMENT_TARGET=15.0
+# macOS 10.10 supplies the Objective-C runtime. Link it directly because newer
+# Xcode toolchains no longer ship the legacy arclite compatibility archive.
+build_framework mac 'mailcore osx' macosx x86_64 MACOSX_DEPLOYMENT_TARGET=10.10 \
+    __DIAGNOSE_INVALID_DEPLOYMENT_TARGET_AS_ERROR=NO CLANG_LINK_OBJC_RUNTIME=NO 'OTHER_LDFLAGS=$(inherited) -lobjc'
 
 echo "Package"
 SIMULATOR="$OUTPUT/simulator/MailCore.framework"
-ditto "$OUTPUT/mailcore/products/Release-iphonesimulator/MailCore.framework" "$SIMULATOR"
-xcrun lipo -create "$SIMULATOR/MailCore" "$ORIGINAL/ios-x86_64-simulator/MailCore.framework/MailCore" -output "$SIMULATOR/MailCore"
+SIM_ARM="$OUTPUT/simulator-arm64/products/Release-iphonesimulator/MailCore.framework"
+SIM_INTEL="$OUTPUT/simulator-intel/products/Release-iphonesimulator/MailCore.framework"
+ditto "$SIM_ARM" "$SIMULATOR"
+xcrun lipo -create "$SIM_ARM/MailCore" "$SIM_INTEL/MailCore" -output "$SIMULATOR/MailCore"
 codesign --force --sign - --timestamp=none "$SIMULATOR"
 xcodebuild -create-xcframework \
-    -framework "$ORIGINAL/ios-arm64_armv7/MailCore.framework" \
+    -framework "$OUTPUT/device/products/Release-iphoneos/MailCore.framework" \
     -framework "$SIMULATOR" \
-    -framework "$ORIGINAL/macos-x86_64/MailCore.framework" \
+    -framework "$OUTPUT/mac/products/Release/MailCore.framework" \
     -output "$OUTPUT/MailCore2.xcframework" > "$LOGS/package.log" 2>&1
-diff -r "$ORIGINAL/ios-arm64_armv7" "$OUTPUT/MailCore2.xcframework/ios-arm64_armv7"
-diff -r "$ORIGINAL/macos-x86_64" "$OUTPUT/MailCore2.xcframework/macos-x86_64"
 (cd "$OUTPUT" && ditto -c -k --keepParent MailCore2.xcframework MailCore2.xcframework.zip)
-xcrun lipo -archs "$OUTPUT/MailCore2.xcframework/ios-arm64_x86_64-simulator/MailCore.framework/MailCore"
 echo "Built $OUTPUT/MailCore2.xcframework.zip"
